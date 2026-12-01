@@ -185,6 +185,30 @@ body {
   font-size: 12px;
 }
 
+.matching-controls {
+  --field-label-height: 16px;
+  --field-label-gap: 4px;
+  --control-height: 36px;
+  align-items: flex-start;
+}
+
+.matching-controls > .field-group {
+  gap: var(--field-label-gap);
+}
+
+.matching-controls > .field-group > label {
+  line-height: var(--field-label-height);
+}
+
+.matching-controls > .field-group > :is(input, select),
+.matching-controls > .load-events-btn {
+  height: var(--control-height);
+}
+
+.matching-controls > .load-events-btn {
+  margin-top: calc(var(--field-label-height) + var(--field-label-gap));
+}
+
 /* Buttons */
 .btn {
   padding: 8px 16px;
@@ -911,6 +935,9 @@ body {
   .controls-row {
     flex-direction: column;
     align-items: stretch;
+  }
+  .matching-controls > .load-events-btn {
+    margin-top: 0;
   }
   .field-group input,
   .field-group select,
