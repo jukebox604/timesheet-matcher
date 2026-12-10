@@ -1,11 +1,15 @@
 from datetime import datetime, timezone, timedelta, date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import html
+import logging
 import re
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Any, cast
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -726,6 +730,47 @@ ASSETS_DIR = FRONTEND_DIST / "assets"
 INDEX_FILE = FRONTEND_DIST / "index.html"
 
 app = FastAPI(title=settings.app_name)
+timesheet_read_log = logging.getLogger("uvicorn.error")
+
+
+def _timesheet_provider_failure(exc: Exception, started: float) -> None:
+    """Keep exception messages, URLs, headers and provider data out of logs."""
+    status = 0
+    if isinstance(exc, httpx.HTTPStatusError):
+        reason, status = "http_status", exc.response.status_code
+    elif isinstance(exc, httpx.TimeoutException):
+        reason = "timeout"
+    elif isinstance(exc, httpx.RequestError):
+        reason = "transport"
+    elif isinstance(exc, ValueError):
+        reason = "response_validation"
+    else:
+        reason = "unexpected"
+    timesheet_read_log.warning(
+        "timesheet_lookup layer=teamwork reason=%s upstream_status=%d elapsed_ms=%d",
+        reason, status, (monotonic() - started) * 1000,
+    )
+
+
+@app.middleware("http")
+async def observe_timesheet_lookup(request: Request, call_next) -> Response:
+    if request.method != "GET" or request.url.path != "/api/teamwork/timesheets":
+        return await call_next(request)
+    started = monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        timesheet_read_log.warning(
+            "timesheet_lookup layer=backend reason=unhandled status=500 elapsed_ms=%d",
+            (monotonic() - started) * 1000,
+        )
+        return Response(status_code=500, headers={"Cache-Control": "no-store"})
+    if response.status_code >= 500:
+        timesheet_read_log.warning(
+            "timesheet_lookup layer=backend reason=http_status status=%d elapsed_ms=%d",
+            response.status_code, (monotonic() - started) * 1000,
+        )
+    return response
 
 
 @app.middleware("http")
@@ -772,6 +817,7 @@ def teamwork_timesheets(
         raise HTTPException(status_code=503, detail="Teamwork is not configured")
     client = TeamworkClient(settings=teamwork_settings)
     effective_user_id = userId or teamwork_settings.user_id
+    started = monotonic()
     try:
         payload = client.get_timesheets(
             start_date=startDate,
@@ -779,7 +825,8 @@ def teamwork_timesheets(
             user_id=effective_user_id,
         )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        _timesheet_provider_failure(exc, started)
+        raise HTTPException(status_code=502, detail="Teamwork timesheet lookup failed") from None
     timesheets = payload.get("timesheets", [])
     meta = payload.get("meta", {}) or {}
     totals = ((meta.get("dailyTotals") or {}) if isinstance(meta, dict) else {})

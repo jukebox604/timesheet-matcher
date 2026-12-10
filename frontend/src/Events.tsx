@@ -589,6 +589,8 @@ function refineSuggestionWithTasks(ev: EventItem, suggestion: SuggestedMatch | n
   }
 }
 
+const TEMP_TIME_PROJECT_ID = 860264
+
 function hasMappedTask(ev: EventItem) {
   const maybe = ev as EventItem & { mappedTaskIds?: unknown; liveLoggedTaskIds?: unknown }
   const mappedIds = Array.isArray(maybe.mappedTaskIds) ? maybe.mappedTaskIds : []
@@ -666,6 +668,11 @@ export default function Events() {
   const [fillerPlan, setFillerPlan] = useState<FillerPlanResponse | null>(null)
   const [eventSource, setEventSource] = useState<EventSource>('teamwork')
   const [loadedEventSource, setLoadedEventSource] = useState('teamwork')
+  const [billingByEvent, setBillingByEvent] = useState<Record<string, boolean>>({})
+  const [loadedSelection, setLoadedSelection] = useState<string | null>(null)
+  const selection = `${start}:${end}:${eventSource}`
+  const selectionReady = loadedSelection === selection
+  const canAct = selectionReady && !loading && !submitting && !runningFiller
   const runningFillerRef = useRef(false)
   const autoLoadedRef = useRef(false)
   const selectedWeekMonday = start
@@ -724,6 +731,7 @@ export default function Events() {
 
   const handleLoad = useCallback(async () => {
     setLoading(true)
+    setLoadedSelection(null)
     setError('')
     try {
       const [data, dailyTotals, availableProjects] = await Promise.all([
@@ -787,12 +795,13 @@ export default function Events() {
       setTaskSearches({})
       setDeskTicketSearches({})
       setFillerPlan(null)
+      setLoadedSelection(selection)
     } catch (e) {
       setError((e as Error).message)
     } finally {
       setLoading(false)
     }
-  }, [end, eventSource, loadDeskTicketsForProject, loadTasksForProject, projects, start])
+  }, [end, eventSource, loadDeskTicketsForProject, loadTasksForProject, projects, selection, start])
 
   useEffect(() => {
     if (autoLoadedRef.current) return
@@ -802,6 +811,10 @@ export default function Events() {
 
   const handleWeekChange = (value: string) => {
     const range = workWeekFromDateInput(value)
+    if (range.start === start && range.end === end) return
+    setLoadedSelection(null)
+    setError('')
+    setActionStatus('')
     setStart(range.start)
     setEnd(range.end)
     setFillerPlan(null)
@@ -947,6 +960,7 @@ export default function Events() {
   }
 
   const handleSubmitMatched = async () => {
+    if (!canAct) return
     const entries = events
       .map(ev => ({ ev, match: confirmedMatches[ev.id] }))
       .filter(({ ev, match }) => match?.projectId && match?.taskId && !hasMappedTask(ev))
@@ -965,7 +979,7 @@ export default function Events() {
           source: ev.source,
           deskTicketId: deskTicket?.id,
           deskTicketSubject: deskTicket?.subject,
-          isBillable: true,
+          isBillable: Number(match!.projectId) !== TEMP_TIME_PROJECT_ID && (billingByEvent[ev.id] ?? true),
         }
       })
     if (entries.length === 0) {
@@ -986,6 +1000,7 @@ export default function Events() {
   }
 
   const handlePlanTimesheetFiller = async () => {
+    if (!canAct) return
     if (runningFillerRef.current) {
       setActionStatus('Time Sheet Filler is already running. Ignoring duplicate click.')
       return
@@ -1006,6 +1021,7 @@ export default function Events() {
   }
 
   const handleCreateApprovedFiller = async (items: FillerPlanItem[]) => {
+    if (!canAct) return
     if (!fillerPlan?.plan.length || !items.length) {
       setActionStatus('No filler plan to approve. Click Plan 40h Fill first.')
       return
@@ -1039,7 +1055,8 @@ export default function Events() {
         setActionStatus(`${summary}${result.skipped.length ? ' Some proposals changed; review the refreshed plan.' : ''}`)
       } catch {
         setFillerPlan(null)
-        setActionStatus(`${summary} Could not refresh recommendations; click Plan 40h Fill before submitting more.`)
+        setLoadedSelection(null)
+        setActionStatus(`${summary} Could not refresh totals and recommendations; click Load Events before submitting more.`)
       }
     } catch (e) {
       setFillerPlan(null)
@@ -1059,13 +1076,14 @@ export default function Events() {
     return Boolean(confirmedMatches[ev.id]?.projectId && confirmedMatches[ev.id]?.taskId) || hasMappedTask(ev)
   }, [confirmedMatches])
 
-  const matchedCount = events.filter(isMatched).length
-  const importedEventMinutes = events.reduce((total, ev) => total + roundToQuarterHour(ev.duration_minutes), 0)
+  const visibleEvents = selectionReady ? events : []
+  const matchedCount = visibleEvents.filter(isMatched).length
+  const importedEventMinutes = visibleEvents.reduce((total, ev) => total + roundToQuarterHour(ev.duration_minutes), 0)
   const weeklyRemainingMinutes = Math.max(WORK_WEEK_TARGET_MINUTES - weeklyLoggedMinutes, 0)
   const weeklyOverageMinutes = Math.max(weeklyLoggedMinutes - WORK_WEEK_TARGET_MINUTES, 0)
   const weeklyProgressPercent = Math.min((weeklyLoggedMinutes / WORK_WEEK_TARGET_MINUTES) * 100, 100)
 
-  const statusFiltered = events.filter(e => {
+  const statusFiltered = visibleEvents.filter(e => {
     if (filter === 'matched') return isMatched(e)
     if (filter === 'unmatched') return !isMatched(e)
     return true
@@ -1136,37 +1154,43 @@ export default function Events() {
       <div className="controls-row matching-controls">
         <div className="field-group week-field">
           <label>Week of Monday</label>
-          <input type="date" value={selectedWeekMonday} onChange={e => handleWeekChange(e.target.value)} disabled={runningFiller} />
+          <input type="date" value={selectedWeekMonday} onChange={e => handleWeekChange(e.target.value)} disabled={runningFiller || loading || submitting} />
           <span className="week-range-hint">Mon–Fri: {formatDate(start)} to {formatDate(end)}</span>
         </div>
         <div className="field-group source-field">
           <label>Calendar source</label>
-          <select value={eventSource} onChange={e => setEventSource(e.target.value as EventSource)}>
+          <select value={eventSource} disabled={loading || submitting || runningFiller} onChange={e => {
+            setLoadedSelection(null)
+            setFillerPlan(null)
+            setError('')
+            setActionStatus('')
+            setEventSource(e.target.value as EventSource)
+          }}>
             <option value="teamwork">Teamwork Calendar</option>
             <option value="google">Google Calendar</option>
           </select>
-          <span className="week-range-hint">Loaded: {loadedEventSource === 'google' ? 'Google' : 'Teamwork'}</span>
+          <span className="week-range-hint">{selectionReady ? `Loaded: ${loadedEventSource === 'google' ? 'Google' : 'Teamwork'}` : 'Not loaded'}</span>
         </div>
-        <button className="btn btn-primary load-events-btn" onClick={handleLoad} disabled={loading || runningFiller}>
+        <button className="btn btn-primary load-events-btn" onClick={handleLoad} disabled={loading || runningFiller || submitting}>
           {loading ? 'Loading…' : 'Load Events'}
         </button>
         <div className="field-group filter-field">
           <label>View</label>
           <select value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
-            <option value="all">All ({events.length})</option>
+            <option value="all">All ({visibleEvents.length})</option>
             <option value="matched">Matched ({matchedCount})</option>
-            <option value="unmatched">Unmatched ({events.length - matchedCount})</option>
+            <option value="unmatched">Unmatched ({visibleEvents.length - matchedCount})</option>
           </select>
         </div>
-        <button className="btn btn-warning load-events-btn" onClick={handlePlanTimesheetFiller} disabled={runningFiller || loading}>
+        <button className="btn btn-warning load-events-btn" onClick={handlePlanTimesheetFiller} disabled={!canAct}>
           {runningFiller ? 'Working…' : 'Plan 40h Fill'}
         </button>
-        <button className="btn btn-primary load-events-btn" onClick={handleSubmitMatched} disabled={submitting || loading}>
+        <button className="btn btn-primary load-events-btn" onClick={handleSubmitMatched} disabled={!canAct}>
           {submitting ? 'Submitting…' : 'Submit Matched'}
         </button>
       </div>
 
-      <div className="week-progress-card">
+      {selectionReady ? <div className="week-progress-card">
         <div className="week-progress-header">
           <div>
             <span className="week-progress-label">Logged + unavailable this week</span>
@@ -1185,12 +1209,12 @@ export default function Events() {
         <div className="week-progress-track" aria-label="40 hour weekly progress">
           <div className={`week-progress-fill ${weeklyOverageMinutes > 0 ? 'week-progress-fill-over' : ''}`} style={{ width: `${weeklyProgressPercent}%` }} />
         </div>
-      </div>
+      </div> : <p className="week-progress-card" role="status">{loading ? 'Loading timesheet totals…' : 'Timesheet totals unavailable. Click Load Events for the selected week.'}</p>}
 
       {error && <p className="error-text">{error}</p>}
       {actionStatus && <p className="action-status-text">{actionStatus}</p>}
 
-      {fillerPlan && (
+      {selectionReady && fillerPlan && (
         <div className="filler-plan-card">
           <div className="filler-plan-header">
             <div>
@@ -1199,7 +1223,7 @@ export default function Events() {
               <small className="week-progress-detail">Task {fillerPlan.fillerTaskId} · {formatHours(fillerPlan.weeklyCurrentMinutes)} credited logged + unavailable · {formatHours(fillerPlan.weeklyRemainingMinutes)} short before filler</small>
             </div>
             <div className="filler-plan-actions">
-              <button className="btn btn-primary btn-small" onClick={() => void handleCreateApprovedFiller(fillerPlan.plan)} disabled={runningFiller || loading || fillerPlan.plan.length === 0}>
+              <button className="btn btn-primary btn-small" onClick={() => void handleCreateApprovedFiller(fillerPlan.plan)} disabled={!canAct || fillerPlan.plan.length === 0}>
                 Submit All Recommended Fillers
               </button>
               <button className="btn btn-secondary btn-small" onClick={handleCancelFillerPlan} disabled={runningFiller}>
@@ -1227,7 +1251,7 @@ export default function Events() {
                       <td>{formatHours(item.minutes)}</td>
                       <td>{item.taskId}</td>
                       <td>
-                        <button type="button" className="btn btn-primary btn-small" onClick={() => void handleCreateApprovedFiller([item])} disabled={runningFiller || loading} aria-label={`Submit filler for ${item.date}: ${item.description}`}>
+                        <button type="button" className="btn btn-primary btn-small" onClick={() => void handleCreateApprovedFiller([item])} disabled={!canAct} aria-label={`Submit filler for ${item.date}: ${item.description}`}>
                           {runningFiller ? 'Working…' : 'Submit Entry'}
                         </button>
                       </td>
@@ -1248,7 +1272,7 @@ export default function Events() {
       )}
 
       <div className="status-text">
-        Showing {filtered.length} of {statusFiltered.length} visible events · {events.length} total · {matchedCount} matched · {events.length - matchedCount} unmatched
+        Showing {filtered.length} of {statusFiltered.length} visible events · {visibleEvents.length} total · {matchedCount} matched · {visibleEvents.length - matchedCount} unmatched
       </div>
 
       <div className="day-filter-bar" aria-label="Filter events by weekday">
@@ -1266,19 +1290,19 @@ export default function Events() {
         ))}
       </div>
 
-      {events.length === 0 && !loading && !error && (
+      {selectionReady && visibleEvents.length === 0 && !loading && !error && (
         <div className="empty-state">
           <p>Current work week loads automatically. Use the <strong>Week</strong> picker above to switch weeks.</p>
         </div>
       )}
 
-      {loading && events.length === 0 && (
+      {loading && visibleEvents.length === 0 && (
         <div className="empty-state">
           <p>Loading events<span className="loading-dots" /></p>
         </div>
       )}
 
-      {events.length > 0 && filtered.length === 0 && !loading && !error && (
+      {visibleEvents.length > 0 && filtered.length === 0 && !loading && !error && (
         <div className="empty-state empty-state-filtered">
           <p>No events found for {selectedDay === 'all' ? 'the current filters' : dayFilterLabel(selectedDay)}.</p>
         </div>
@@ -1328,6 +1352,23 @@ export default function Events() {
                   {ev._calendar_name ? ` · ${ev._calendar_name}` : ''}
                 </div>
                 <p className="event-description">{cleanDescription(descriptionWithAttendees(ev, selectedDeskTicket))}</p>
+                {!hasMappedTask(ev) && (
+                  <div className="billing-control">
+                    <label>
+                      <input
+                        type="checkbox"
+                        aria-label={`Billable: ${getTitle(ev)}`}
+                        checked={selectedProject !== TEMP_TIME_PROJECT_ID && (billingByEvent[ev.id] ?? true)}
+                        disabled={!canAct || selectedProject === TEMP_TIME_PROJECT_ID}
+                        onChange={e => {
+                          const checked = e.currentTarget.checked
+                          setBillingByEvent(previous => ({ ...previous, [ev.id]: checked }))
+                        }}
+                      />{' '}Billable
+                    </label>
+                    {selectedProject === TEMP_TIME_PROJECT_ID && <small>DG | Temp Time is always nonbillable.</small>}
+                  </div>
+                )}
                 <div className="suggestion-box">
                   <span className="suggestion-label">Suggested match</span>
                   {suggestion ? (

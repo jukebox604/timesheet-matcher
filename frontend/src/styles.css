@@ -926,3 +926,16 @@ body {
     justify-content: center;
   }
 }
+.billing-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+.billing-control label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.billing-control small { color: var(--text-secondary); }
