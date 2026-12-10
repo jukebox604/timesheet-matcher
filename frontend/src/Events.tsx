@@ -589,6 +589,8 @@ function refineSuggestionWithTasks(ev: EventItem, suggestion: SuggestedMatch | n
   }
 }
 
+const TEMP_TIME_PROJECT_ID = 860264
+
 function hasMappedTask(ev: EventItem) {
   const maybe = ev as EventItem & { mappedTaskIds?: unknown; liveLoggedTaskIds?: unknown }
   const mappedIds = Array.isArray(maybe.mappedTaskIds) ? maybe.mappedTaskIds : []
@@ -666,6 +668,7 @@ export default function Events() {
   const [fillerPlan, setFillerPlan] = useState<FillerPlanResponse | null>(null)
   const [eventSource, setEventSource] = useState<EventSource>('teamwork')
   const [loadedEventSource, setLoadedEventSource] = useState('teamwork')
+  const [billingByEvent, setBillingByEvent] = useState<Record<string, boolean>>({})
   const [loadedSelection, setLoadedSelection] = useState<string | null>(null)
   const selection = `${start}:${end}:${eventSource}`
   const selectionReady = loadedSelection === selection
@@ -976,7 +979,7 @@ export default function Events() {
           source: ev.source,
           deskTicketId: deskTicket?.id,
           deskTicketSubject: deskTicket?.subject,
-          isBillable: true,
+          isBillable: Number(match!.projectId) !== TEMP_TIME_PROJECT_ID && (billingByEvent[ev.id] ?? true),
         }
       })
     if (entries.length === 0) {
@@ -1349,6 +1352,23 @@ export default function Events() {
                   {ev._calendar_name ? ` · ${ev._calendar_name}` : ''}
                 </div>
                 <p className="event-description">{cleanDescription(descriptionWithAttendees(ev, selectedDeskTicket))}</p>
+                {!hasMappedTask(ev) && (
+                  <div className="billing-control">
+                    <label>
+                      <input
+                        type="checkbox"
+                        aria-label={`Billable: ${getTitle(ev)}`}
+                        checked={selectedProject !== TEMP_TIME_PROJECT_ID && (billingByEvent[ev.id] ?? true)}
+                        disabled={!canAct || selectedProject === TEMP_TIME_PROJECT_ID}
+                        onChange={e => {
+                          const checked = e.currentTarget.checked
+                          setBillingByEvent(previous => ({ ...previous, [ev.id]: checked }))
+                        }}
+                      />{' '}Billable
+                    </label>
+                    {selectedProject === TEMP_TIME_PROJECT_ID && <small>DG | Temp Time is always nonbillable.</small>}
+                  </div>
+                )}
                 <div className="suggestion-box">
                   <span className="suggestion-label">Suggested match</span>
                   {suggestion ? (
