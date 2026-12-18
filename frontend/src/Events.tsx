@@ -591,6 +591,8 @@ function refineSuggestionWithTasks(ev: EventItem, suggestion: SuggestedMatch | n
 
 const TEMP_TIME_PROJECT_ID = 860264
 
+const skipKey = (source: string, ev: EventItem) => JSON.stringify([source, ev.calendarId, ev.id, eventStartValue(ev)])
+
 function hasMappedTask(ev: EventItem) {
   const maybe = ev as EventItem & { mappedTaskIds?: unknown; liveLoggedTaskIds?: unknown }
   const mappedIds = Array.isArray(maybe.mappedTaskIds) ? maybe.mappedTaskIds : []
@@ -649,7 +651,7 @@ export default function Events() {
   const [weeklyUnavailableMinutes, setWeeklyUnavailableMinutes] = useState(0)
   const [weeklyPersonalCommitmentMinutes, setWeeklyPersonalCommitmentMinutes] = useState(0)
   const [loading, setLoading] = useState(false)
-  const [filter, setFilter] = useState<'all' | 'matched' | 'unmatched'>('all')
+  const [filter, setFilter] = useState<'all' | 'matched' | 'unmatched' | 'skipped'>('all')
   const [selectedDay, setSelectedDay] = useState<DayFilter>('all')
   const [matches, setMatches] = useState<Record<string, MatchEntry>>({})
   const [confirmedMatches, setConfirmedMatches] = useState<Record<string, MatchEntry>>({})
@@ -669,6 +671,8 @@ export default function Events() {
   const [eventSource, setEventSource] = useState<EventSource>('teamwork')
   const [loadedEventSource, setLoadedEventSource] = useState('teamwork')
   const [billingByEvent, setBillingByEvent] = useState<Record<string, boolean>>({})
+  const [skippedOccurrences, setSkippedOccurrences] = useState<ReadonlySet<string>>(() => new Set())
+  const isSkipped = (ev: EventItem) => !hasMappedTask(ev) && skippedOccurrences.has(skipKey(loadedEventSource, ev))
   const [loadedSelection, setLoadedSelection] = useState<string | null>(null)
   const selection = `${start}:${end}:${eventSource}`
   const selectionReady = loadedSelection === selection
@@ -963,7 +967,7 @@ export default function Events() {
     if (!canAct) return
     const entries = events
       .map(ev => ({ ev, match: confirmedMatches[ev.id] }))
-      .filter(({ ev, match }) => match?.projectId && match?.taskId && !hasMappedTask(ev))
+      .filter(({ ev, match }) => match?.projectId && match?.taskId && !hasMappedTask(ev) && !isSkipped(ev))
       .map(({ ev, match }) => {
         const deskTicket = selectedDeskTickets[ev.id]
         return {
@@ -1077,13 +1081,18 @@ export default function Events() {
   }, [confirmedMatches])
 
   const visibleEvents = selectionReady ? events : []
-  const matchedCount = visibleEvents.filter(isMatched).length
-  const importedEventMinutes = visibleEvents.reduce((total, ev) => total + roundToQuarterHour(ev.duration_minutes), 0)
+  const includedEvents = visibleEvents.filter(ev => !isSkipped(ev))
+  const matchedCount = includedEvents.filter(isMatched).length
+  const skippedCount = visibleEvents.length - includedEvents.length
+  const unmatchedCount = includedEvents.length - matchedCount
+  const importedEventMinutes = includedEvents.reduce((total, ev) => total + roundToQuarterHour(ev.duration_minutes), 0)
   const weeklyRemainingMinutes = Math.max(WORK_WEEK_TARGET_MINUTES - weeklyLoggedMinutes, 0)
   const weeklyOverageMinutes = Math.max(weeklyLoggedMinutes - WORK_WEEK_TARGET_MINUTES, 0)
   const weeklyProgressPercent = Math.min((weeklyLoggedMinutes / WORK_WEEK_TARGET_MINUTES) * 100, 100)
 
   const statusFiltered = visibleEvents.filter(e => {
+    if (filter === 'skipped') return isSkipped(e)
+    if (filter !== 'all' && isSkipped(e)) return false
     if (filter === 'matched') return isMatched(e)
     if (filter === 'unmatched') return !isMatched(e)
     return true
@@ -1179,7 +1188,8 @@ export default function Events() {
           <select value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
             <option value="all">All ({visibleEvents.length})</option>
             <option value="matched">Matched ({matchedCount})</option>
-            <option value="unmatched">Unmatched ({visibleEvents.length - matchedCount})</option>
+            <option value="unmatched">Unmatched ({unmatchedCount})</option>
+            <option value="skipped">Skipped ({skippedCount})</option>
           </select>
         </div>
         <button className="btn btn-warning load-events-btn" onClick={handlePlanTimesheetFiller} disabled={!canAct}>
@@ -1272,7 +1282,7 @@ export default function Events() {
       )}
 
       <div className="status-text">
-        Showing {filtered.length} of {statusFiltered.length} visible events · {visibleEvents.length} total · {matchedCount} matched · {visibleEvents.length - matchedCount} unmatched
+        Showing {filtered.length} of {statusFiltered.length} visible events · {visibleEvents.length} total · {matchedCount} matched · {unmatchedCount} unmatched · {skippedCount} skipped
       </div>
 
       <div className="day-filter-bar" aria-label="Filter events by weekday">
@@ -1323,7 +1333,8 @@ export default function Events() {
           const taskSearch = taskSearches[ev.id] || ''
           const filteredProjectTasks = filterTasks(projectTasks, taskSearch)
           const isTasksLoading = selectedProject ? loadingTasks[selectedProject] : false
-          const matched = isMatched(ev)
+          const skipped = isSkipped(ev)
+          const matched = !skipped && isMatched(ev)
           const selectedProjectName = projectName(selectedProject)
           const selectedTaskName = taskName(selectedProject, selectedTask)
           const deskTicketSearch = deskTicketSearches[ev.id] || ''
@@ -1343,7 +1354,7 @@ export default function Events() {
                 <div className="event-title-row">
                   <span className="event-title">{getTitle(ev)}</span>
                   <span className={`badge ${matched ? 'badge-matched' : 'badge-unmatched'}`}>
-                    {matched ? 'Matched' : 'Unmatched'}
+                    {skipped ? 'Skipped' : matched ? 'Matched' : 'Unmatched'}
                   </span>
                 </div>
                 <div className="event-time">
@@ -1353,6 +1364,29 @@ export default function Events() {
                 </div>
                 <p className="event-description">{cleanDescription(descriptionWithAttendees(ev, selectedDeskTicket))}</p>
                 {!hasMappedTask(ev) && (
+                  <div className="billing-control">
+                    <label>
+                      <input
+                        type="checkbox"
+                        aria-label={`Skip this event: ${getTitle(ev)}`}
+                        checked={skipped}
+                        disabled={!canAct}
+                        onChange={e => {
+                          const checked = e.currentTarget.checked
+                          const key = skipKey(loadedEventSource, ev)
+                          setSkippedOccurrences(previous => {
+                            const next = new Set(previous)
+                            if (checked) next.add(key)
+                            else next.delete(key)
+                            return next
+                          })
+                        }}
+                      />{' '}Skip this event
+                    </label>
+                    {skipped && <small>Excluded from imported calendar time and submission.</small>}
+                  </div>
+                )}
+                {!skipped && !hasMappedTask(ev) && (
                   <div className="billing-control">
                     <label>
                       <input
@@ -1369,7 +1403,7 @@ export default function Events() {
                     {selectedProject === TEMP_TIME_PROJECT_ID && <small>DG | Temp Time is always nonbillable.</small>}
                   </div>
                 )}
-                <div className="suggestion-box">
+                {!skipped && <div className="suggestion-box">
                   <span className="suggestion-label">Suggested match</span>
                   {suggestion ? (
                     <div className="suggestion-copy">
@@ -1383,8 +1417,8 @@ export default function Events() {
                       <span>Select the project and task manually.</span>
                     </div>
                   )}
-                </div>
-                {(selectedProject || deskTicketOptions.length > 0 || selectedDeskTicket) && (
+                </div>}
+                {!skipped && (selectedProject || deskTicketOptions.length > 0 || selectedDeskTicket) && (
                   <div className="desk-ticket-box">
                     <span className="suggestion-label">Related Desk ticket</span>
                     <input
@@ -1419,7 +1453,7 @@ export default function Events() {
                   </div>
                 )}
               </div>
-              <div className="event-actions">
+              {!skipped && <div className="event-actions">
                 <select
                   value={selectedProject ?? ''}
                   onChange={e => handleSelectProject(ev.id, e.target.value ? Number(e.target.value) : null)}
@@ -1461,7 +1495,7 @@ export default function Events() {
                 <button className="btn btn-secondary btn-small" onClick={() => handleClear(ev.id)}>
                   Clear
                 </button>
-              </div>
+              </div>}
             </div>
           )
         })}
