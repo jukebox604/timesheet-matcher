@@ -665,6 +665,7 @@ export default function Events() {
   const [loadingDeskTickets, setLoadingDeskTickets] = useState<Record<number, boolean>>({})
   const [error, setError] = useState('')
   const [actionStatus, setActionStatus] = useState('')
+  const [submissionIssues, setSubmissionIssues] = useState<Array<{ title: string; message: string; notSent: boolean }>>([])
   const [submitting, setSubmitting] = useState(false)
   const [runningFiller, setRunningFiller] = useState(false)
   const [fillerPlan, setFillerPlan] = useState<FillerPlanResponse | null>(null)
@@ -819,6 +820,7 @@ export default function Events() {
     setLoadedSelection(null)
     setError('')
     setActionStatus('')
+    setSubmissionIssues([])
     setStart(range.start)
     setEnd(range.end)
     setFillerPlan(null)
@@ -991,13 +993,23 @@ export default function Events() {
       return
     }
     setSubmitting(true)
+    setSubmissionIssues([])
     setActionStatus('Submitting matched entries…')
+    const titles = new Map(events.map(event => [event.id, getTitle(event)]))
     try {
       const result = await submitMatchedEntries(entries)
       setActionStatus(`Submitted ${result.created.length}; skipped ${result.skipped.length}; errors ${result.errors.length}.`)
+      setSubmissionIssues(result.errors.map(issue => {
+        const message = typeof issue?.error === 'string' ? issue.error.trim().slice(0, 500) : ''
+        return {
+          title: titles.get(issue?.eventId ?? '') || 'Unidentified entry',
+          message: message || 'The app did not return a reason for this entry.',
+          notSent: issue?.delivery === 'not-sent' || /\bno Teamwork (?:write|request) sent\b/i.test(message),
+        }
+      }))
       await handleLoad()
     } catch (e) {
-      setActionStatus((e as Error).message)
+      setActionStatus(`${(e as Error).message}. The batch outcome is unconfirmed. Check Teamwork before retrying.`)
     } finally {
       setSubmitting(false)
     }
@@ -1173,6 +1185,7 @@ export default function Events() {
             setFillerPlan(null)
             setError('')
             setActionStatus('')
+            setSubmissionIssues([])
             setEventSource(e.target.value as EventSource)
           }}>
             <option value="teamwork">Teamwork Calendar</option>
@@ -1222,7 +1235,20 @@ export default function Events() {
       </div> : <p className="week-progress-card" role="status">{loading ? 'Loading timesheet totals…' : 'Timesheet totals unavailable. Click Load Events for the selected week.'}</p>}
 
       {error && <p className="error-text">{error}</p>}
-      {actionStatus && <p className="action-status-text">{actionStatus}</p>}
+      {actionStatus && <p className="action-status-text" role="status">{actionStatus}</p>}
+      {submissionIssues.length > 0 && (
+        <section className="filler-plan-card" aria-label="Matched submission details">
+          <strong>Entries needing review</strong>
+          <ul>
+            {submissionIssues.map((issue, index) => (
+              <li key={index}>
+                <strong>{issue.title}</strong> — {issue.notSent ? 'Not sent to Teamwork' : 'Needs reconciliation'}: {issue.message}
+              </li>
+            ))}
+          </ul>
+          {submissionIssues.some(issue => !issue.notSent) && <p>Check Teamwork before retrying any entry that needs reconciliation.</p>}
+        </section>
+      )}
 
       {selectionReady && fillerPlan && (
         <div className="filler-plan-card">
