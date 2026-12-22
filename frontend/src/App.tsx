@@ -66,7 +66,7 @@ export default function App() {
           <div className="nav-brand">Timesheet Matcher</div>
           <button className="logout-btn" onClick={handleLogout}>Logout</button>
         </nav>
-        <Events />
+        <Events key={user.sub || user.email} account={user.sub || user.email} />
       </div>
     )
   }

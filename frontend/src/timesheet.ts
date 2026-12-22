@@ -138,7 +138,13 @@ export interface SubmitMatchedEntry {
   isBillable?: boolean
 }
 
-export async function submitMatchedEntries(entries: SubmitMatchedEntry[]): Promise<{ status: string; created: unknown[]; skipped: unknown[]; errors: unknown[] }> {
+export interface MatchedSubmissionIssue {
+  eventId?: string
+  error?: string
+  delivery?: 'not-sent' | 'unconfirmed'
+}
+
+export async function submitMatchedEntries(entries: SubmitMatchedEntry[]): Promise<{ status: string; created: unknown[]; skipped: unknown[]; errors: MatchedSubmissionIssue[] }> {
   const res = await post('/api/teamwork/submit-matched', { entries })
   return res.json()
 }
