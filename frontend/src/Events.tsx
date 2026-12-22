@@ -1,3 +1,4 @@
+import { classifyReceipt, readDraft, writeDraft, type DraftRow, type RowStatus } from './stagedTimesheet'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { fetchEvents, fetchProjects, fetchTasks, fetchTimesheetTotals, submitMatchedEntries, planTimesheetFiller, createTimesheetFiller, fetchDeskTickets, type EventItem, type TeamworkProject, type TeamworkTask, type DeskTicket, type EventSource, type FillerPlanResponse, type FillerPlanItem } from './timesheet'
 import { descriptionWithAttendees } from './attendeeDetails'
@@ -641,8 +642,16 @@ function deskTicketLabel(ticket: DeskTicket) {
   return `#${ticket.id} — ${ticket.subject}`
 }
 
-export default function Events() {
-  const defaults = useMemo(() => currentWorkWeek(), [])
+export default function Events({ account }: { account: string }) {
+  const accountDraft = `timesheet.draft.v1:${JSON.stringify(account)}`
+  const weekKey = `${accountDraft}:active-week`
+  const defaults = useMemo(() => {
+    try {
+      const remembered = localStorage.getItem(weekKey)
+      if (remembered && /^\d{4}-\d{2}-\d{2}$/.test(remembered)) return workWeekFromDateInput(remembered)
+    } catch { /* fall back to the current week */ }
+    return currentWorkWeek()
+  }, [weekKey])
   const [start, setStart] = useState(defaults.start)
   const [end, setEnd] = useState(defaults.end)
   const [events, setEvents] = useState<EventItem[]>([])
@@ -667,6 +676,12 @@ export default function Events() {
   const [actionStatus, setActionStatus] = useState('')
   const [submissionIssues, setSubmissionIssues] = useState<Array<{ title: string; message: string; notSent: boolean }>>([])
   const [submitting, setSubmitting] = useState(false)
+  const [review, setReview] = useState<Set<string> | null>(null)
+  const [rowStatuses, setRowStatuses] = useState<Record<string, RowStatus>>({})
+  const [draftWarning, setDraftWarning] = useState('')
+  const [editing, setEditing] = useState(false)
+  const submitInFlight = useRef(false)
+  const continuation = useRef(false)
   const [runningFiller, setRunningFiller] = useState(false)
   const [fillerPlan, setFillerPlan] = useState<FillerPlanResponse | null>(null)
   const [eventSource, setEventSource] = useState<EventSource>('teamwork')
@@ -677,7 +692,37 @@ export default function Events() {
   const [loadedSelection, setLoadedSelection] = useState<string | null>(null)
   const selection = `${start}:${end}:${eventSource}`
   const selectionReady = loadedSelection === selection
-  const canAct = selectionReady && !loading && !submitting && !runningFiller
+  const canAct = selectionReady && !loading && !submitting && !runningFiller && !editing
+  const draftKey = `${accountDraft}:range:${selection}`
+  const statusKey = useCallback((ev: EventItem, source: string) =>
+    `${accountDraft}:delivery:${JSON.stringify([ev.source || source, ev.id])}`, [accountDraft])
+  const identity = (source: string, ev: EventItem) => JSON.stringify([skipKey(source, ev), ev.duration_minutes])
+
+  useEffect(() => {
+    if (!selectionReady) return
+    try {
+      const rows = readDraft(localStorage, draftKey)
+      for (const ev of events) {
+        const match = matches[ev.id]
+        const ticket = selectedDeskTickets[ev.id]
+        const billing = billingByEvent[ev.id]
+        const skip = skippedOccurrences.has(skipKey(loadedEventSource, ev))
+        const key = identity(loadedEventSource, ev)
+        if (hasMappedTask(ev) || rowStatuses[ev.id] === 'confirmed' || (!match && !ticket && billing === undefined && !skip)) {
+          rows.delete(key)
+        } else {
+          rows.set(key, { projectId: match?.projectId ?? null, taskId: match?.taskId ?? null,
+            matched: Boolean(confirmedMatches[ev.id]), skip, billable: billing,
+            ticket: ticket && { id: ticket.id, subject: ticket.subject } })
+        }
+      }
+      writeDraft(localStorage, draftKey, rows)
+      localStorage.setItem(weekKey, start)
+      setDraftWarning('')
+    } catch {
+      setDraftWarning('Draft changes could not be saved in this browser.')
+    }
+  }, [selectionReady, draftKey, events, matches, confirmedMatches, selectedDeskTickets, billingByEvent, skippedOccurrences, loadedEventSource, rowStatuses, start, weekKey])
   const runningFillerRef = useRef(false)
   const autoLoadedRef = useRef(false)
   const selectedWeekMonday = start
@@ -737,6 +782,7 @@ export default function Events() {
   const handleLoad = useCallback(async () => {
     setLoading(true)
     setLoadedSelection(null)
+    setReview(null)
     setError('')
     try {
       const [data, dailyTotals, availableProjects] = await Promise.all([
@@ -749,11 +795,27 @@ export default function Events() {
       const loadedUnavailableMinutes = Object.values(dailyTotals.unavailableDailyTotals).reduce((total, minutes) => total + Number(minutes || 0), 0)
       const loadedCreditedMinutes = Object.values(dailyTotals.creditedDailyTotals).reduce((total, minutes) => total + Number(minutes || 0), 0)
       const loadedPersonalCommitmentMinutes = Object.values(dailyTotals.personalCommitmentUnloggedDailyTotals).reduce((total, minutes) => total + Number(minutes || 0), 0)
+      const source = data.query?.source || eventSource
+      let saved = new Map<string, DraftRow>()
+      const statuses: Record<string, RowStatus> = {}
+      try {
+        saved = readDraft(localStorage, draftKey)
+        for (const ev of loadedEvents) {
+          const delivery = localStorage.getItem(statusKey(ev, source))
+          if (delivery !== null) statuses[ev.id] = delivery === 'confirmed' ? 'confirmed' : 'held'
+        }
+      } catch { setDraftWarning('Saved drafts could not be read in this browser.') }
       const initialMatches: Record<string, MatchEntry> = {}
+      const restoredMatches: Record<string, MatchEntry> = {}
+      const restoredBilling: Record<string, boolean> = {}
+      const restoredTickets: Record<string, DeskTicket> = {}
+      const restoredSkips = new Set<string>()
       const suggestedProjectIds = new Set<number>()
       const baseSuggestions: Record<string, SuggestedMatch> = {}
 
       for (const ev of loadedEvents) {
+        const draft = saved.get(identity(source, ev))
+        if (draft?.projectId && !hasMappedTask(ev) && statuses[ev.id] !== 'confirmed') suggestedProjectIds.add(draft.projectId)
         const suggestion = suggestForEvent(ev, availableProjects)
         if (suggestion) {
           baseSuggestions[ev.id] = suggestion
@@ -771,6 +833,16 @@ export default function Events() {
       const loadedDeskTickets = loadedDeskTicketEntries.flat()
 
       for (const ev of loadedEvents) {
+        const draft = saved.get(identity(source, ev))
+        if (draft && !hasMappedTask(ev) && statuses[ev.id] !== 'confirmed') {
+          const match = { eventId: ev.id, projectId: draft.projectId, taskId: draft.taskId }
+          initialMatches[ev.id] = match
+          if (draft.matched && draft.projectId && draft.taskId) restoredMatches[ev.id] = match
+          if (draft.billable !== undefined) restoredBilling[ev.id] = draft.billable
+          if (draft.ticket) restoredTickets[ev.id] = draft.ticket
+          if (draft.skip) restoredSkips.add(skipKey(source, ev))
+          continue
+        }
         const baseSuggestion = baseSuggestions[ev.id]
         const refinedSuggestion = refineSuggestionWithTasks(
           ev,
@@ -795,8 +867,11 @@ export default function Events() {
       setWeeklyPersonalCommitmentMinutes(loadedPersonalCommitmentMinutes)
       setDeskTickets(loadedDeskTickets)
       setMatches(initialMatches)
-      setConfirmedMatches({})
-      setSelectedDeskTickets({})
+      setConfirmedMatches(restoredMatches)
+      setSelectedDeskTickets(restoredTickets)
+      setBillingByEvent(restoredBilling)
+      setSkippedOccurrences(restoredSkips)
+      setRowStatuses(statuses)
       setTaskSearches({})
       setDeskTicketSearches({})
       setFillerPlan(null)
@@ -806,7 +881,7 @@ export default function Events() {
     } finally {
       setLoading(false)
     }
-  }, [end, eventSource, loadDeskTicketsForProject, loadTasksForProject, projects, selection, start])
+  }, [end, eventSource, loadDeskTicketsForProject, loadTasksForProject, projects, selection, start, draftKey, statusKey])
 
   useEffect(() => {
     if (autoLoadedRef.current) return
@@ -821,6 +896,9 @@ export default function Events() {
     setError('')
     setActionStatus('')
     setSubmissionIssues([])
+    setReview(null)
+    continuation.current = false
+    try { localStorage.setItem(weekKey, range.start) } catch { /* ignore unavailable storage */ }
     setStart(range.start)
     setEnd(range.end)
     setFillerPlan(null)
@@ -866,6 +944,7 @@ export default function Events() {
       return
     }
 
+    setEditing(true)
     const [projectTasks] = await Promise.all([
       loadTasksForProject(projectId),
       loadDeskTicketsForProject(projectId),
@@ -875,6 +954,7 @@ export default function Events() {
       ...prev,
       [eventId]: { eventId, projectId, taskId: suggestedTaskId },
     }))
+    setEditing(false)
   }
 
   const handleSelectTask = (eventId: string, taskId: number | null) => {
@@ -919,6 +999,11 @@ export default function Events() {
   }
 
   const handleSelectDeskTicket = async (eventId: string, ticket: DeskTicket | null) => {
+    setConfirmedMatches(prev => {
+      const next = { ...prev }
+      delete next[eventId]
+      return next
+    })
     if (!ticket) {
       setSelectedDeskTickets(prev => {
         const next = { ...prev }
@@ -936,6 +1021,7 @@ export default function Events() {
       || (existingMatch?.projectId && validProjectIds.has(existingMatch.projectId) ? existingMatch.projectId : null)
       || (suggestedProjectId && validProjectIds.has(suggestedProjectId) ? suggestedProjectId : null)
     if (linkedProjectId) {
+      setEditing(true)
       const [projectTasks] = await Promise.all([
         loadTasksForProject(linkedProjectId),
         loadDeskTicketsForProject(linkedProjectId),
@@ -956,6 +1042,7 @@ export default function Events() {
           },
         }
       })
+      setEditing(false)
     }
   }
 
@@ -965,11 +1052,9 @@ export default function Events() {
     await loadDeskTicketsForProject(projectId, value)
   }
 
-  const handleSubmitMatched = async () => {
-    if (!canAct) return
-    const entries = events
+  const stagedEntries = events
       .map(ev => ({ ev, match: confirmedMatches[ev.id] }))
-      .filter(({ ev, match }) => match?.projectId && match?.taskId && !hasMappedTask(ev) && !isSkipped(ev))
+      .filter(({ ev, match }) => match?.projectId && match?.taskId && !hasMappedTask(ev) && !isSkipped(ev) && !rowStatuses[ev.id] && roundToQuarterHour(ev.duration_minutes) > 0)
       .map(({ ev, match }) => {
         const deskTicket = selectedDeskTickets[ev.id]
         return {
@@ -988,29 +1073,68 @@ export default function Events() {
           isBillable: Number(match!.projectId) !== TEMP_TIME_PROJECT_ID && (billingByEvent[ev.id] ?? true),
         }
       })
-    if (entries.length === 0) {
-      setActionStatus('No newly matched entries to submit. Click Match on entries first.')
-      return
-    }
+  const reviewedEntries = stagedEntries.filter(entry => review?.has(entry.eventId))
+  const handleSubmitMatched = async () => {
+    if (!canAct || !review || !reviewedEntries.length || submitInFlight.current) return
+    submitInFlight.current = true
     setSubmitting(true)
+    setReview(null)
     setSubmissionIssues([])
-    setActionStatus('Submitting matched entries…')
-    const titles = new Map(events.map(event => [event.id, getTitle(event)]))
+    const issues: Array<{ title: string; message: string; notSent: boolean }> = []
+    let submitted = 0
+    let alreadySubmitted = 0
+    let paused = false
     try {
-      const result = await submitMatchedEntries(entries)
-      setActionStatus(`Submitted ${result.created.length}; skipped ${result.skipped.length}; errors ${result.errors.length}.`)
-      setSubmissionIssues(result.errors.map(issue => {
-        const message = typeof issue?.error === 'string' ? issue.error.trim().slice(0, 500) : ''
-        return {
-          title: titles.get(issue?.eventId ?? '') || 'Unidentified entry',
-          message: message || 'The app did not return a reason for this entry.',
-          notSent: issue?.delivery === 'not-sent' || /\bno Teamwork (?:write|request) sent\b/i.test(message),
+      // Each request gets its own server time budget. Never retry a POST.
+      for (const [index, entry] of reviewedEntries.entries()) {
+        setActionStatus(`Submitting entry ${index + 1} of ${reviewedEntries.length}… ${submitted + alreadySubmitted} confirmed.`)
+        const ev = events.find(event => event.id === entry.eventId)!
+        const key = statusKey(ev, loadedEventSource)
+        const outcome = await navigator.locks.request(key, { ifAvailable: true }, async lock => {
+          if (!lock) return { kind: 'held' as const, message: 'This occurrence is being submitted in another tab.' }
+          const previous = localStorage.getItem(key)
+          if (previous === 'confirmed') return { kind: 'confirmed' as const }
+          if (previous !== null) return { kind: 'held' as const }
+          // Write ahead so a tab close, network failure or reload cannot redispatch this row.
+          localStorage.setItem(key, 'held')
+          setRowStatuses(prev => ({ ...prev, [entry.eventId]: 'held' }))
+          let result
+          try {
+            result = classifyReceipt(entry.eventId, await submitMatchedEntries([entry]))
+          } catch { return { kind: 'held' as const } }
+          if (result.kind === 'not-sent') {
+            localStorage.removeItem(key)
+            setRowStatuses(prev => {
+              const next = { ...prev }
+              delete next[entry.eventId]
+              return next
+            })
+          } else if (result.kind === 'created' || result.kind === 'confirmed') {
+            localStorage.setItem(key, 'confirmed')
+          }
+          return result
+        })
+        if (outcome.kind === 'created' || outcome.kind === 'confirmed') {
+          if (outcome.kind === 'created') submitted++
+          else alreadySubmitted++
+          setRowStatuses(prev => ({ ...prev, [entry.eventId]: 'confirmed' }))
+          continue
         }
-      }))
-      await handleLoad()
-    } catch (e) {
-      setActionStatus(`${(e as Error).message}. The batch outcome is unconfirmed. Check Teamwork before retrying.`)
+        if (outcome.kind === 'held') setRowStatuses(prev => ({ ...prev, [entry.eventId]: 'held' }))
+        issues.push({ title: getTitle(ev), notSent: outcome.kind === 'not-sent',
+          message: outcome.message || (outcome.kind === 'held' ? 'The result could not be confirmed. Check Teamwork before retrying.' : 'Still staged for review.') })
+        paused = true
+        break
+      }
+    } catch {
+      paused = true
+      issues.push({ title: 'Submission paused', notSent: false, message: 'Browser storage or submission lock is unavailable. Check Teamwork before retrying an entry marked Needs reconciliation.' })
     } finally {
+      continuation.current = paused || reviewedEntries.length < stagedEntries.length
+      setSubmissionIssues(issues)
+      setActionStatus(`Submitted ${submitted}; already submitted ${alreadySubmitted}.${paused ? ' Paused. Remaining eligible entries are still staged.' : ''}`)
+      await handleLoad()
+      submitInFlight.current = false
       setSubmitting(false)
     }
   }
@@ -1089,8 +1213,8 @@ export default function Events() {
   }
 
   const isMatched = useCallback((ev: EventItem) => {
-    return Boolean(confirmedMatches[ev.id]?.projectId && confirmedMatches[ev.id]?.taskId) || hasMappedTask(ev)
-  }, [confirmedMatches])
+    return Boolean(confirmedMatches[ev.id]?.projectId && confirmedMatches[ev.id]?.taskId) || hasMappedTask(ev) || rowStatuses[ev.id] === 'confirmed'
+  }, [confirmedMatches, rowStatuses])
 
   const visibleEvents = selectionReady ? events : []
   const includedEvents = visibleEvents.filter(ev => !isSkipped(ev))
@@ -1175,17 +1299,19 @@ export default function Events() {
       <div className="controls-row matching-controls">
         <div className="field-group week-field">
           <label>Week of Monday</label>
-          <input type="date" value={selectedWeekMonday} onChange={e => handleWeekChange(e.target.value)} disabled={runningFiller || loading || submitting} />
+          <input type="date" value={selectedWeekMonday} onChange={e => handleWeekChange(e.target.value)} disabled={editing || runningFiller || loading || submitting} />
           <span className="week-range-hint">Mon–Fri: {formatDate(start)} to {formatDate(end)}</span>
         </div>
         <div className="field-group source-field">
           <label>Calendar source</label>
-          <select value={eventSource} disabled={loading || submitting || runningFiller} onChange={e => {
+          <select value={eventSource} disabled={editing || loading || submitting || runningFiller} onChange={e => {
             setLoadedSelection(null)
             setFillerPlan(null)
             setError('')
             setActionStatus('')
             setSubmissionIssues([])
+            setReview(null)
+            continuation.current = false
             setEventSource(e.target.value as EventSource)
           }}>
             <option value="teamwork">Teamwork Calendar</option>
@@ -1193,7 +1319,7 @@ export default function Events() {
           </select>
           <span className="week-range-hint">{selectionReady ? `Loaded: ${loadedEventSource === 'google' ? 'Google' : 'Teamwork'}` : 'Not loaded'}</span>
         </div>
-        <button className="btn btn-primary load-events-btn" onClick={handleLoad} disabled={loading || runningFiller || submitting}>
+        <button className="btn btn-primary load-events-btn" onClick={handleLoad} disabled={editing || loading || runningFiller || submitting}>
           {loading ? 'Loading…' : 'Load Events'}
         </button>
         <div className="field-group filter-field">
@@ -1208,8 +1334,8 @@ export default function Events() {
         <button className="btn btn-warning load-events-btn" onClick={handlePlanTimesheetFiller} disabled={!canAct}>
           {runningFiller ? 'Working…' : 'Plan 40h Fill'}
         </button>
-        <button className="btn btn-primary load-events-btn" onClick={handleSubmitMatched} disabled={!canAct}>
-          {submitting ? 'Submitting…' : 'Submit Matched'}
+        <button className="btn btn-primary load-events-btn" onClick={() => setReview(new Set(stagedEntries.map(entry => entry.eventId)))} disabled={!canAct || stagedEntries.length === 0}>
+          {submitting ? 'Submitting…' : `${continuation.current ? 'Review Remaining' : 'Review & Submit'} (${stagedEntries.length})`}
         </button>
       </div>
 
@@ -1235,6 +1361,25 @@ export default function Events() {
       </div> : <p className="week-progress-card" role="status">{loading ? 'Loading timesheet totals…' : 'Timesheet totals unavailable. Click Load Events for the selected week.'}</p>}
 
       {error && <p className="error-text">{error}</p>}
+      {selectionReady && <p className="week-range-hint">{draftWarning || 'Drafts save in this browser. Use Review & Submit when you’re ready.'}</p>}
+      {review && canAct && (
+        <section className="filler-plan-card" aria-label="Review matched entries">
+          <strong>{reviewedEntries.length} selected · {formatDuration(reviewedEntries.reduce((minutes, entry) => minutes + entry.duration_minutes, 0))}</strong>
+          <ul>
+            {stagedEntries.map(entry => {
+              const ev = events.find(event => event.id === entry.eventId)!
+              return <li key={entry.eventId}><label><input type="checkbox" checked={review.has(entry.eventId)} onChange={e => {
+                const next = new Set(review)
+                if (e.currentTarget.checked) next.add(entry.eventId)
+                else next.delete(entry.eventId)
+                setReview(next)
+              }} /> {getTitle(ev)} · {formatDate(eventStartValue(ev))} · {formatDuration(entry.duration_minutes)} · {projectName(entry.projectId) || `Project #${entry.projectId}`} / {taskName(entry.projectId, entry.taskId) || `Task #${entry.taskId}`} · {entry.isBillable ? 'Billable' : 'Nonbillable'}{entry.deskTicketId ? ` · Desk #${entry.deskTicketId}` : ''}</label></li>
+            })}
+          </ul>
+          <button className="btn btn-primary btn-small" disabled={!reviewedEntries.length} onClick={() => void handleSubmitMatched()}>Submit {reviewedEntries.length} approved</button>{' '}
+          <button className="btn btn-secondary btn-small" onClick={() => setReview(null)}>Cancel Review</button>
+        </section>
+      )}
       {actionStatus && <p className="action-status-text" role="status">{actionStatus}</p>}
       {submissionIssues.length > 0 && (
         <section className="filler-plan-card" aria-label="Matched submission details">
@@ -1346,6 +1491,8 @@ export default function Events() {
 
       <div className="event-list">
         {filtered.map(ev => {
+          const delivery = rowStatuses[ev.id]
+          const editable = canAct && !review && !delivery && !hasMappedTask(ev)
           const match = matches[ev.id]
           const selectedProject = match?.projectId
           const selectedTask = match?.taskId
@@ -1380,7 +1527,7 @@ export default function Events() {
                 <div className="event-title-row">
                   <span className="event-title">{getTitle(ev)}</span>
                   <span className={`badge ${matched ? 'badge-matched' : 'badge-unmatched'}`}>
-                    {skipped ? 'Skipped' : matched ? 'Matched' : 'Unmatched'}
+                    {delivery === 'held' && !hasMappedTask(ev) ? 'Needs reconciliation' : delivery === 'confirmed' || hasMappedTask(ev) ? 'Already logged' : skipped ? 'Skipped' : matched ? 'Staged' : 'Unmatched'}
                   </span>
                 </div>
                 <div className="event-time">
@@ -1396,7 +1543,7 @@ export default function Events() {
                         type="checkbox"
                         aria-label={`Skip this event: ${getTitle(ev)}`}
                         checked={skipped}
-                        disabled={!canAct}
+                        disabled={!editable}
                         onChange={e => {
                           const checked = e.currentTarget.checked
                           const key = skipKey(loadedEventSource, ev)
@@ -1419,7 +1566,7 @@ export default function Events() {
                         type="checkbox"
                         aria-label={`Billable: ${getTitle(ev)}`}
                         checked={selectedProject !== TEMP_TIME_PROJECT_ID && (billingByEvent[ev.id] ?? true)}
-                        disabled={!canAct || selectedProject === TEMP_TIME_PROJECT_ID}
+                        disabled={!editable || selectedProject === TEMP_TIME_PROJECT_ID}
                         onChange={e => {
                           const checked = e.currentTarget.checked
                           setBillingByEvent(previous => ({ ...previous, [ev.id]: checked }))
@@ -1451,14 +1598,14 @@ export default function Events() {
                       type="search"
                       value={deskTicketSearch}
                       placeholder={selectedProject ? 'Search Desk tickets by ID or subject…' : 'Select a project to search Desk tickets…'}
-                      disabled={!selectedProject || isDeskTicketsLoading}
+                      disabled={!editable || !selectedProject || isDeskTicketsLoading}
                       onChange={e => void handleDeskTicketSearch(ev.id, selectedProject, e.target.value)}
                     />
                     <select
                       value={selectedDeskTicket?.id ?? ''}
-                      disabled={!selectedProject && deskTicketOptions.length === 0}
+                      disabled={!editable || (!selectedProject && deskTicketOptions.length === 0)}
                       onChange={e => {
-                        const ticket = deskTickets.find(item => item.id === Number(e.target.value)) || null
+                        const ticket = deskTicketOptions.find(item => item.id === Number(e.target.value)) || null
                         void handleSelectDeskTicket(ev.id, ticket)
                       }}
                     >
@@ -1481,6 +1628,7 @@ export default function Events() {
               </div>
               {!skipped && <div className="event-actions">
                 <select
+                  disabled={!editable}
                   value={selectedProject ?? ''}
                   onChange={e => handleSelectProject(ev.id, e.target.value ? Number(e.target.value) : null)}
                 >
@@ -1494,13 +1642,13 @@ export default function Events() {
                     type="search"
                     value={taskSearch}
                     placeholder="Search tasks…"
-                    disabled={!selectedProject || isTasksLoading}
+                    disabled={!editable || !selectedProject || isTasksLoading}
                     onChange={e => setTaskSearches(prev => ({ ...prev, [ev.id]: e.target.value }))}
                   />
                   <select
                     value={selectedTask ?? ''}
                     onChange={e => handleSelectTask(ev.id, e.target.value ? Number(e.target.value) : null)}
-                    disabled={!selectedProject || isTasksLoading}
+                    disabled={!editable || !selectedProject || isTasksLoading}
                   >
                     <option value="">{isTasksLoading ? 'Loading tasks…' : taskSearch ? `— ${filteredProjectTasks.length} matching tasks —` : '— Select Task —'}</option>
                     {selectedTask && !filteredProjectTasks.some(t => t.id === selectedTask) && selectedTaskName && (
@@ -1513,12 +1661,12 @@ export default function Events() {
                 </div>
                 <button
                   className="btn btn-primary btn-small"
-                  disabled={!selectedProject || !selectedTask}
+                  disabled={!editable || !selectedProject || !selectedTask}
                   onClick={() => handleMatch(ev.id)}
                 >
                   Match
                 </button>
-                <button className="btn btn-secondary btn-small" onClick={() => handleClear(ev.id)}>
+                <button className="btn btn-secondary btn-small" disabled={!editable} onClick={() => handleClear(ev.id)}>
                   Clear
                 </button>
               </div>}
